@@ -771,11 +771,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                 logger.warning("[Signal] Received signal %d; stopping chassis and holding arms...", signum)
                 stop_event.set()
 
-        prev_sigint = signal.signal(signal.SIGINT, _on_signal)
+        # Ensure SIGINT raises KeyboardInterrupt during connect() / confirmation prompt even when
+        # started as a background child under bash (where POSIX initializes SIGINT to SIG_IGN).
+        prev_sigint = signal.signal(signal.SIGINT, signal.default_int_handler)
         prev_sigterm = signal.signal(signal.SIGTERM, _on_signal)
 
         try:
-            robot.connect()
+            try:
+                robot.connect()
+            except KeyboardInterrupt:
+                logger.warning("[Signal] Aborted by Ctrl+C before episode start.")
+                return 130
+
+            # Switch to non-raising SIGINT/SIGTERM handlers for the closed-loop episode;
+            # robot.connect() already preserved GalbotSDK's C++ handlers for clean disconnect().
+            signal.signal(signal.SIGINT, _on_signal)
+            signal.signal(signal.SIGTERM, _on_signal)
+
             result = run_sana_episode(
                 policy=policy,
                 robot=robot,
@@ -796,8 +808,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 0 if result["failure"] is None else 1
         finally:
-            # Keep non-raising SIGINT handler active during robot.disconnect(), because GalbotSDK's
-            # request_shutdown() raises SIGINT internally to wake wait_for_shutdown().
             try:
                 if robot.is_connected:
                     robot.disconnect()

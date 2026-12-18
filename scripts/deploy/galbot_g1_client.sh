@@ -125,6 +125,7 @@ SANA_LOCAL_PORT="${SANA_LOCAL_PORT:-${CLI_PORT:-8000}}"
 SANA_REMOTE_PORT="${SANA_REMOTE_PORT:-8000}"
 SANA_SSH_CONNECT_TIMEOUT="${SANA_SSH_CONNECT_TIMEOUT:-15}"
 SANA_SSH_CIPHER="${SANA_SSH_CIPHER:-aes128-gcm@openssh.com}"
+SANA_SHUTDOWN_TIMEOUT="${SANA_SHUTDOWN_TIMEOUT:-10}"
 
 if [ -z "${SANA_SSH_HOST}" ] || [ -z "${SANA_SSH_USER}" ]; then
     echo "[ERROR] SSH tunnel enabled, but SANA_SSH_HOST or SANA_SSH_USER is empty. Set them in ${ENV_FILE} or environment." >&2
@@ -136,6 +137,7 @@ CLIENT_PID=""
 ASKPASS_SCRIPT=""
 SSH_LOG_FILE=""
 CLEANED_UP=0
+SIGNAL_COUNT=0
 
 cleanup() {
     if [ "${CLEANED_UP}" -eq 1 ]; then
@@ -170,10 +172,36 @@ cleanup() {
 on_signal() {
     local sig="$1"
     local code="$2"
+    SIGNAL_COUNT=$((SIGNAL_COUNT + 1))
+
     if [ -n "${CLIENT_PID}" ] && kill -0 "${CLIENT_PID}" 2>/dev/null; then
-        # Let the Python client stop the chassis (wz=0) and disconnect GalbotSDK cleanly first.
-        kill "-${sig}" "${CLIENT_PID}" 2>/dev/null || true
-        wait "${CLIENT_PID}" 2>/dev/null || true
+        if [ "${SIGNAL_COUNT}" -ge 2 ]; then
+            echo "[Launcher] Second interrupt received; force-stopping client (pid=${CLIENT_PID})..." >&2
+            kill -KILL "${CLIENT_PID}" 2>/dev/null || true
+            wait "${CLIENT_PID}" 2>/dev/null || true
+        else
+            # Let the Python client stop the chassis (wz=0) and disconnect GalbotSDK cleanly first.
+            kill "-${sig}" "${CLIENT_PID}" 2>/dev/null || true
+            local ticks=$(( SANA_SHUTDOWN_TIMEOUT * 10 ))
+            local i=0
+            while [ "${i}" -lt "${ticks}" ] && kill -0 "${CLIENT_PID}" 2>/dev/null; do
+                sleep 0.1
+                i=$((i + 1))
+            done
+            if kill -0 "${CLIENT_PID}" 2>/dev/null; then
+                echo "[Launcher] Client did not exit within ${SANA_SHUTDOWN_TIMEOUT}s; sending SIGTERM..." >&2
+                kill -TERM "${CLIENT_PID}" 2>/dev/null || true
+                for _ in $(seq 1 20); do
+                    kill -0 "${CLIENT_PID}" 2>/dev/null || break
+                    sleep 0.1
+                done
+            fi
+            if kill -0 "${CLIENT_PID}" 2>/dev/null; then
+                echo "[Launcher] Client still running; sending SIGKILL..." >&2
+                kill -KILL "${CLIENT_PID}" 2>/dev/null || true
+            fi
+            wait "${CLIENT_PID}" 2>/dev/null || true
+        fi
     fi
     cleanup
     exit "${code}"

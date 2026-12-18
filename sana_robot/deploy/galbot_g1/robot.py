@@ -29,11 +29,14 @@ Requires only Python stdlib, ``numpy``, ``opencv-python``, and ``galbot_sdk.g1``
 
 from __future__ import annotations
 
+import ctypes
 import importlib
 import json
 import logging
 import math
 import re
+import signal
+import sys
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -1043,6 +1046,7 @@ class GalbotG1Robot:
         mono_s_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self.config = config
+        self._use_real_sdk: bool = sdk_loader is None
         self._sdk_loader = _load_galbot_sdk if sdk_loader is None else sdk_loader
         self._confirm_fn = input if confirm_fn is None else confirm_fn
         self._wall_ns = wall_ns_fn
@@ -1053,6 +1057,7 @@ class GalbotG1Robot:
         self._sdk_initialized: bool = False
         self._controllers_started: bool = False
         self._is_connected: bool = False
+        self._saved_sdk_sigactions: dict[int, Any] = {}
 
         self._safety = SafetyController(config)
         self._ts_checker = SensorTimestampChecker(config, wall_ns_fn=wall_ns_fn, mono_s_fn=mono_s_fn)
@@ -1105,6 +1110,53 @@ class GalbotG1Robot:
     def last_state_46d(self) -> np.ndarray | None:
         return self._last_state_46d
 
+    def _capture_sdk_sigactions_and_reinstall_python_handlers(self) -> None:
+        """Save GalbotSDK's C++ SIGINT/SIGTERM handlers installed by ``init()`` and restore Python's handlers.
+
+        Without this, pressing Ctrl+C invokes GalbotSDK's C++ handler directly, tearing down DDS
+        publishers before Python can send ``set_base_velocity(0)`` / ``stop_base()`` / arm hold.
+        The saved C ``sigaction`` structs are restored right before ``request_shutdown()`` in
+        ``disconnect()`` so ``wait_for_shutdown()`` wakes up cleanly.
+        """
+        if (
+            not self._use_real_sdk
+            or not sys.platform.startswith("linux")
+            or threading.current_thread() is not threading.main_thread()
+        ):
+            return
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            saved: dict[int, Any] = {}
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                buf = (ctypes.c_byte * 256)()
+                if libc.sigaction(int(sig), None, ctypes.byref(buf)) == 0:
+                    saved[int(sig)] = buf
+                cur = signal.getsignal(sig)
+                if sig == signal.SIGINT and (cur is None or cur == signal.SIG_IGN):
+                    signal.signal(sig, signal.default_int_handler)
+                elif cur is not None:
+                    signal.signal(sig, cur)
+            self._saved_sdk_sigactions = saved
+        except Exception as exc:
+            logger.warning("[GalbotG1] Could not preserve Python signal handlers after SDK init: %s", exc)
+
+    def _restore_sdk_sigactions(self) -> None:
+        """Restore GalbotSDK's saved C++ ``sigaction`` handlers prior to ``request_shutdown()``."""
+        if (
+            not self._saved_sdk_sigactions
+            or not sys.platform.startswith("linux")
+            or threading.current_thread() is not threading.main_thread()
+        ):
+            return
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            for sig, buf in list(self._saved_sdk_sigactions.items()):
+                libc.sigaction(int(sig), ctypes.byref(buf), None)
+        except Exception as exc:
+            logger.warning("[GalbotG1] Could not restore GalbotSDK signal handlers before shutdown: %s", exc)
+        finally:
+            self._saved_sdk_sigactions.clear()
+
     def connect(self) -> None:
         if self._is_connected:
             raise RuntimeError("GalbotG1Robot is already connected")
@@ -1119,6 +1171,7 @@ class GalbotG1Robot:
             if not robot.init(sensor_set):
                 raise RuntimeError("GalbotRobot.init() returned False")
             self._sdk_initialized = True
+            self._capture_sdk_sigactions_and_reinstall_python_handlers()
             if self.config.sdk_init_wait_s > 0.0:
                 time.sleep(self.config.sdk_init_wait_s)
 
@@ -1704,12 +1757,14 @@ class GalbotG1Robot:
         if not self._is_connected or self._robot is None:
             raise RuntimeError("GalbotG1Robot is not connected")
 
+        interp_err: BaseException | None = None
         with self._interp_lock:
             if self._interp_error is not None:
-                err = self._interp_error
+                interp_err = self._interp_error
                 self._interp_error = None
-                self.hold(hard_stop_base=True)
-                raise RuntimeError(f"Background arm interpolator failed: {err}") from err
+        if interp_err is not None:
+            self.hold(hard_stop_base=True)
+            raise RuntimeError(f"Background arm interpolator failed: {interp_err}") from interp_err
 
         measured_16d, wrench_12d = self.read_proprio_fast()
         raw_force_norm_lr = (
@@ -1946,11 +2001,16 @@ class GalbotG1Robot:
                 except Exception:
                     logger.exception("[GalbotG1] disconnect stop_trajectory_execution() failed")
             if sdk_initialized:
+                # Hand SIGINT/SIGTERM back to GalbotSDK's C++ handlers right before
+                # request_shutdown(), which internally raises SIGINT to wake wait_for_shutdown().
+                self._restore_sdk_sigactions()
                 for method_name in ("request_shutdown", "wait_for_shutdown", "destroy"):
                     try:
                         getattr(robot, method_name)()
                     except Exception:
                         logger.exception("[GalbotG1] %s() failed during disconnect", method_name)
+
+        self._saved_sdk_sigactions.clear()
 
         if self._telemetry_file is not None:
             try:

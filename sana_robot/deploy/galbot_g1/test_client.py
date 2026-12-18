@@ -802,6 +802,43 @@ class TestEndToEndWithMockServer(unittest.TestCase):
         finally:
             srv.close()
 
+    def test_background_interp_error_stops_without_deadlock(self):
+        """Regression test: surfacing _interp_error inside send_command() must not self-deadlock on _interp_lock."""
+        backend = MockGalbotRobotBackend()
+        sdk = _make_mock_sdk(backend)
+        cfg = GalbotG1Config(
+            dry_run=False,
+            control_fps=30.0,
+            dispatch_hz=120.0,
+            sdk_init_wait_s=0.0,
+            reset_start_pose=False,
+            confirm_before_motion=False,
+            startup_policy="reject",
+            record_jsonl=False,
+        )
+        robot = GalbotG1Robot(cfg, sdk_loader=lambda: sdk)
+        robot.connect()
+        try:
+            obs = robot.read_observation()
+            cmd = np.zeros(35, dtype=np.float32)
+            cmd[0:16] = obs.state_46d[0:16].astype(np.float32)
+            cmd[34] = 0.20
+            robot.send_command(cmd, cmd)
+
+            # Simulate a background 120 Hz arm interpolation publish error (e.g. PUBLISH_FAIL).
+            with robot._interp_lock:
+                robot._interp_error = RuntimeError("simulated PUBLISH_FAIL")
+
+            t0 = time.monotonic()
+            with self.assertRaises(RuntimeError) as ctx:
+                robot.send_command(cmd, cmd)
+            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertIn("simulated PUBLISH_FAIL", str(ctx.exception))
+            self.assertEqual(backend.base_vels[-1], 0.0)
+            self.assertGreaterEqual(backend.stop_base_calls, 1)
+        finally:
+            robot.disconnect()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
