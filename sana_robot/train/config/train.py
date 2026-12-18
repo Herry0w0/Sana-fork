@@ -47,7 +47,10 @@ class ARTrainConfig:
     action_loss_weight: float = 1.0
     timestep_weighting: bool = True
     instruction_dropout: float = 0.1
+    tracker: str = "wandb"
     wandb_project: str = "sana-robot"
+    swanlab_project: Optional[str] = None
+    swanlab_mode: Optional[str] = None
     run_name: Optional[str] = None
 
 
@@ -86,5 +89,8 @@ class BaseTrainConfig:
     seed: int = 1
     action_loss_weight: float = 1.0
     instruction_dropout: float = 0.1
+    tracker: str = "wandb"
     wandb_project: str = "sana-robot"
+    swanlab_project: Optional[str] = None
+    swanlab_mode: Optional[str] = None
     run_name: Optional[str] = None

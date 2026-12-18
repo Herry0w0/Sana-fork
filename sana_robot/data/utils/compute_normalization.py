@@ -27,7 +27,11 @@ def compute_normalization(dataset, output, lerobot_mapping=None) -> dict:
         The normalization: ``center``, ``scale`` and ``mask`` [80].
     """
     storage = open_storage(dataset, lerobot_mapping)
-    rows = np.concatenate([storage.read_rows(record)[0] for record in storage.episodes])
+    pairs = [storage.read_rows(record) for record in storage.episodes]
+    rows = np.concatenate([state for state, _ in pairs])
+    action_only = storage.info.action_mask & ~storage.info.state_mask
+    if np.any(action_only):
+        rows[:, action_only] = np.concatenate([action for _, action in pairs])[:, action_only]
     weights = np.concatenate([np.full(record.rows, 1.0 / record.rows) for record in storage.episodes])
     normalization = quantile_normalization(rows, weights, storage.info.state_mask | storage.info.action_mask)
     save_normalization(output, normalization)

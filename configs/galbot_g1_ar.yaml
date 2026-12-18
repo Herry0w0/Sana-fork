@@ -1,0 +1,63 @@
+# SANA-Robot-AR finetuning recipe for Galbot G1 (46D state / 35D action, torso_ros EEF + 12D wrist F/T + chassis_wz).
+# Modeled on official configs/robotwin_ar.yaml, tuned & profiled on 2x RTX 6000D (85 GB, GPUs 1 & 2):
+#   - Peak VRAM: ~58.2 GB alloc / ~72.5 GB reserved per GPU at chunk_budget=48 (~95.6 chunks/step across 2 GPUs,
+#     ~89.2 supervised chunks/step; Gemma-2-2B cached & released).
+#   - Throughput: ~16.2 s/step steady-state (online VAE with batched obs + augmentation, fused AdamW, data=0.00s).
+#   - SANA epoch math: EpisodeWindowDataset expands 161 eps into 5,152 shifted windows (~69.3k supervised chunks,
+#     ~777 steps/epoch at chunk_budget=48 on 2 GPUs). max_steps=4000 trains ~5.15 SANA epochs (~357k supervised chunks)
+#     in ~18.0h, saving checkpoints every 1000 steps.
+#
+# Launch:
+#   CUDA_VISIBLE_DEVICES=1,2 GPUS=2 bash scripts/train/train_ar.sh configs/galbot_g1_ar.yaml
+
+work_dir: /mnt/data3/jiangxirui/train_outputs/sana_robot_ar_galbot_g1_46s_35a_2gpu
+checkpoint: checkpoints/sana_robot_ar_pretrain.pth
+vae: checkpoints/LTX-2.3-Diffusers
+text_encoder: checkpoints/gemma-2-2b-it
+policy:
+  spatial_layout: t_shape
+  actions_per_chunk: 32
+  sliding_window_chunks: 1
+data:
+  path: /mnt/data3/jiangxirui/datasets/views/galbot_g1_sana_view_46s_35a
+  lerobot_mapping: configs/galbot_g1_lerobot_mapping.json
+  normalization: /mnt/data3/jiangxirui/datasets/views/galbot_g1_sana_view_46s_35a/sana_normalization.json
+  view_sizes: [[384, 480], [192, 256], [192, 256]]
+  latent_store: null
+  augmentation:
+    camera:
+      views: [head_left]
+      probability: 0.5
+      scale: [0.95, 1.0]
+    lighting:
+      gain_probability: 0.7
+      gain: [0.8, 1.2]
+      shadow_probability: 0.7
+      shadow_width: [0.25, 0.6]
+      shadow_depth: [0.15, 0.35]
+    color:
+      brightness: 0.2
+      contrast: 0.2
+      saturation: 0.25
+      gamma: 0.1
+  chunk_size: 32
+  video_frame_stride: 4
+  chunk_budget: 48
+  num_workers: 6
+optimizer:
+  learning_rate: 3.0e-5
+  betas: [0.9, 0.95]
+  eps: 1.0e-10
+  weight_decay: 0.01
+  decay_biases_and_norms: true
+  warmup_steps: 200
+  min_learning_rate_ratio: 0.01
+  gradient_clip: 1.0
+max_steps: 4000
+save_steps: 1000
+log_steps: 10
+seed: 1
+action_loss_weight: 1.0
+instruction_dropout: 0.1
+tracker: swanlab
+swanlab_project: galbot_g1_sana_robot

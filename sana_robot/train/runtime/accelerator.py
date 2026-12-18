@@ -15,12 +15,14 @@ from torch.distributed.fsdp import ShardingStrategy
 PROCESS_GROUP_TIMEOUT = datetime.timedelta(seconds=5400)
 
 
-def build_accelerator(block_name: str) -> Accelerator:
-    """Build the Accelerator of a run: bf16 autocast and, on several GPUs, FSDP that shards the parameters inside a node and replicates them across nodes, one FSDP unit per policy layer."""
+def build_accelerator(
+    block_name: str, sharding_strategy: str = "HYBRID_SHARD", log_with: str | None = "wandb"
+) -> Accelerator:
+    """Build the Accelerator of a run: bf16 autocast and, on several GPUs, FSDP that shards the parameters inside a node and replicates them across nodes, one FSDP unit per policy layer, with forward and backward prefetch enabled."""
     plugin = FullyShardedDataParallelPlugin(
-        sharding_strategy="HYBRID_SHARD",
+        sharding_strategy=sharding_strategy,
         backward_prefetch="BACKWARD_PRE",
-        forward_prefetch=False,
+        forward_prefetch=True,
         auto_wrap_policy="transformer_based_wrap",
         transformer_cls_names_to_wrap=[block_name],
         state_dict_type="FULL_STATE_DICT",
@@ -30,7 +32,7 @@ def build_accelerator(block_name: str) -> Accelerator:
         cpu_ram_efficient_loading=False,
     )
     handler = InitProcessGroupKwargs(timeout=PROCESS_GROUP_TIMEOUT)
-    return Accelerator(mixed_precision="bf16", fsdp_plugin=plugin, log_with="wandb", kwargs_handlers=[handler])
+    return Accelerator(mixed_precision="bf16", fsdp_plugin=plugin, log_with=log_with, kwargs_handlers=[handler])
 
 
 def shard_process_group(model: torch.nn.Module):

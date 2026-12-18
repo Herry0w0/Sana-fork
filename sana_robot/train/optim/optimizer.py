@@ -50,4 +50,6 @@ def build_optimizer(
         The optimizer with two parameter groups.
     """
     groups = parameter_groups(model, weight_decay, decay_biases_and_norms)
-    return torch.optim.AdamW(groups, lr=learning_rate, betas=tuple(betas), eps=eps, weight_decay=weight_decay)
+    return torch.optim.AdamW(
+        groups, lr=learning_rate, betas=tuple(betas), eps=eps, weight_decay=weight_decay, fused=torch.cuda.is_available()
+    )

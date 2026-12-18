@@ -4,12 +4,16 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
+
 import torch
 
 from sana_robot.data.ar.teacher_forcing import (
+    OBSERVATION_BATCH,
     action_row_positions,
     assemble_teacher_forcing_latents,
-    encode_teacher_forcing_latents,
+    bucket_padding_chunks,
+    observation_frame_indices,
     strip_view_latents,
     target_frame_positions,
     teacher_forcing_action_timesteps,
@@ -17,6 +21,7 @@ from sana_robot.data.ar.teacher_forcing import (
     with_state_rows,
 )
 from sana_robot.data.format.video import VAE_TEMPORAL_STRIDE, frames_to_model_range
+from sana_robot.utils.vae import encode_in_batches
 from sana_robot.train.flow_matching.loss import (
     chunk_action_losses,
     chunk_video_losses,
@@ -54,21 +59,50 @@ def pad_chunks(latents: torch.Tensor, chunks: int) -> torch.Tensor:
 
 @torch.no_grad()
 def encode_window_latents(batch: dict, encode, device) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return the clean latents of a batch of windows: the causal encoding of every window [B, C, 1 + L * f, tokens] and its observations [B, C, L - 1, tokens], read from the batch or encoded from each window's own frames."""
+    """Return the clean latents of a batch of windows: the causal encoding of every window [B, C, 1 + L * f, tokens] and its observations [B, C, L - 1, tokens], read from the batch or encoded from each window's own frames. Observation frames across all windows and same-resolution views are batched together into ``OBSERVATION_BATCH`` passes (bit-exact with per-window encoding)."""
     if "window_latents" in batch:
         return batch["window_latents"].to(device).float(), batch["observation_latents"].to(device).float()
     longest = int(batch["teacher_forcing_num_chunks"])
     frames_per_chunk = (batch["frames"][0].shape[1] - 1) // longest
-    windows, observations = [], []
-    for row, count in enumerate(batch["chunk_counts"].tolist()):
-        views = []
-        for frames in batch["frames"]:
+    latents_per_chunk = frames_per_chunk // VAE_TEMPORAL_STRIDE
+    counts = batch["chunk_counts"].tolist()
+    num_rows = len(counts)
+    num_views = len(batch["frames"])
+
+    win_views = [[None] * num_views for _ in range(num_rows)]
+    obs_groups = defaultdict(list)
+    obs_meta = defaultdict(list)
+
+    for view_idx, frames in enumerate(batch["frames"]):
+        hw = (int(frames.shape[-2]), int(frames.shape[-1]))
+        for row, count in enumerate(counts):
             clip = frames_to_model_range(frames[row : row + 1, : 1 + frames_per_chunk * count].to(device))
-            views.append(encode_teacher_forcing_latents(encode, clip, count))
-        window = strip_view_latents([view[0] for view in views])
-        observation = strip_view_latents([view[1] for view in views])
-        windows.append(pad_chunks(window, (longest - count) * (frames_per_chunk // VAE_TEMPORAL_STRIDE)))
-        observations.append(pad_chunks(observation, longest - count))
+            filler = clip[:, -1:].expand(-1, bucket_padding_chunks(count) * frames_per_chunk, -1, -1, -1)
+            wl = encode(torch.cat((clip, filler), dim=1).transpose(1, 2))
+            win_views[row][view_idx] = wl[:, :, : 1 + count * latents_per_chunk]
+            if count > 1:
+                idx = observation_frame_indices(count, frames_per_chunk).to(device)
+                obs_groups[hw].append(clip[0, idx].unsqueeze(2))
+                obs_meta[hw].append((row, view_idx, count - 1))
+
+    obs_views = [[None] * num_views for _ in range(num_rows)]
+    for hw, chunks_list in obs_groups.items():
+        all_obs = torch.cat(chunks_list, dim=0)
+        encoded = encode_in_batches(encode, all_obs, OBSERVATION_BATCH).squeeze(2)
+        offset = 0
+        for row, view_idx, n in obs_meta[hw]:
+            obs_views[row][view_idx] = encoded[offset : offset + n].unsqueeze(0).transpose(1, 2)
+            offset += n
+
+    windows, observations = [], []
+    for row, count in enumerate(counts):
+        window = strip_view_latents(win_views[row])
+        windows.append(pad_chunks(window, (longest - count) * latents_per_chunk))
+        if count == 1:
+            observations.append(pad_chunks(window[:, :, :0], longest - 1))
+        else:
+            observation = strip_view_latents(obs_views[row])
+            observations.append(pad_chunks(observation, longest - count))
     return torch.cat(windows), torch.cat(observations)
 
 

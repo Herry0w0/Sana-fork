@@ -21,6 +21,9 @@ ROBOT_FIELDS = {
     "right_hand": slice(46, 58),
     "camera_position": slice(58, 61),
     "camera_rotation": slice(61, 67),
+    "chassis_wz": slice(67, 68),
+    "left_wrist_effort": slice(68, 74),
+    "right_wrist_effort": slice(74, 80),
 }
 
 ROTATION_FIELDS = ("left_eef_rotation", "right_eef_rotation", "camera_rotation")

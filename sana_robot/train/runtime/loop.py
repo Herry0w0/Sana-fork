@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import time
+
 import torch
 from accelerate import Accelerator
 from accelerate.utils import set_seed
@@ -21,7 +23,7 @@ from sana_robot.train.optim.ema import start_average
 from sana_robot.train.optim.optimizer import build_optimizer
 from sana_robot.train.optim.schedule import cosine_schedule
 from sana_robot.train.runtime.accelerator import shard_process_group
-from sana_robot.train.runtime.tracking import step_logs
+from sana_robot.train.runtime.tracking import finish_tracking, log_metrics, step_logs
 from sana_robot.train.step.batch import batch_to_device
 from sana_robot.train.step.update import update_parameters
 
@@ -73,6 +75,8 @@ def train_policy(config, accelerator: Accelerator, policy: torch.nn.Module, load
     set_seed(config.seed + (step + 1) // config.save_steps + accelerator.process_index)
 
     model.train()
+    last_log_time = time.perf_counter()
+    steps_since_log = 0
     while step < config.max_steps:
         loader.batch_sampler.set_epoch(epoch, epoch_step)
         for batch in loader:
@@ -90,11 +94,15 @@ def train_policy(config, accelerator: Accelerator, policy: torch.nn.Module, load
                 settings.gradient_clip,
                 process_group,
             )
-            step, epoch_step = step + 1, epoch_step + 1
+            step, epoch_step, steps_since_log = step + 1, epoch_step + 1, steps_since_log + 1
             if step % config.log_steps == 0:
+                now = time.perf_counter()
+                step_time_s = (now - last_log_time) / max(steps_since_log, 1)
+                last_log_time = now
+                steps_since_log = 0
                 logs = step_logs(accelerator, losses, norms, groups, learning_rate)
                 logs["epoch"] = epoch
-                accelerator.log(logs, step=step)
+                log_metrics(accelerator, config, logs, step, config.max_steps, step_time_s)
             if step % config.save_steps == 0 or step == config.max_steps:
                 position = {"step": step, "epoch": epoch, "epoch_step": epoch_step, "plan": plan}
                 save_checkpoint(accelerator, model, average, config.work_dir, position)
@@ -102,4 +110,4 @@ def train_policy(config, accelerator: Accelerator, policy: torch.nn.Module, load
                 break
         else:
             epoch, epoch_step = epoch + 1, 0
-    accelerator.end_training()
+    finish_tracking(accelerator, config)

@@ -34,7 +34,9 @@ def train_base(config: BaseTrainConfig) -> None:
         config: The run.
     """
     policy = SanaRobotBase(**config.policy)
-    accelerator = build_accelerator(type(policy.blocks[0]).__name__)
+    accelerator = build_accelerator(
+        type(policy.blocks[0]).__name__, log_with="wandb" if config.tracker == "wandb" else None
+    )
     device, world_size = accelerator.device, accelerator.num_processes
     start_tracking(accelerator, config, config.run_name or Path(config.work_dir).name)
 
@@ -54,6 +56,7 @@ def train_base(config: BaseTrainConfig) -> None:
     plan = {"windows": len(dataset), "batch_size": data.batch_size, "world_size": world_size, "seed": config.seed}
     encode_video = None if latent_store else load_video_encoder(config.vae, device)
     encode_text = load_text_encoder(config.text_encoder, device)
+    encode_text.warm_storage(dataset.storage, release_model=True)
 
     def step_loss(model, batch: dict) -> dict:
         text_embeddings, text_mask = encode_text(training_prompts(batch, config.instruction_dropout))

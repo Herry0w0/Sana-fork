@@ -17,8 +17,16 @@ HEAD_DIM = 128
 FWD = dict(BLOCK_V=64, BLOCK_T=128, num_warps=8, num_stages=1)
 BWD_STATE = dict(BLOCK_V=64, BLOCK_T=32, num_warps=4, num_stages=2)
 BWD_TOKEN = dict(BLOCK_V=64, BLOCK_T=64, num_warps=8, num_stages=2)
+BWD_TOKEN_100K = dict(BLOCK_V=64, BLOCK_T=64, num_warps=8, num_stages=1)
 BWD_Z = dict(BLOCK_T=128, num_warps=4)
 (ZERO, PERSISTENT, BRANCH) = (0, 1, 2)
+
+
+def _bwd_token_config(device: torch.device) -> dict:
+    """Use single-stage pipelining on GPUs with <=100 KB shared memory per block (e.g. RTX 6000D / RTX 5090 sm_120)."""
+    if device.type == "cuda" and torch.cuda.get_device_properties(device).shared_memory_per_block_optin < 163840:
+        return BWD_TOKEN_100K
+    return BWD_TOKEN
 
 
 @triton.jit
@@ -794,7 +802,7 @@ class _TeacherForcingGatedDelta(torch.autograd.Function):
             N,
             M,
             HEAD_DIM=HEAD_DIM,
-            **BWD_TOKEN,
+            **_bwd_token_config(dev),
         )
         ddecay = (stbar * sbuf).sum((-1, -2))
         dq_den = dk_den = None
