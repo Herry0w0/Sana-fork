@@ -8,6 +8,7 @@ import traceback
 from dataclasses import dataclass, field
 from typing import List
 
+import cv2
 import numpy as np
 import pyrallis
 import torch
@@ -126,7 +127,7 @@ class PolicyServer:
         self.runner = None
 
     def description(self) -> dict:
-        """Return what the client has to know of the policy: the control frequency, the control steps between two frames, the size the policy reads every camera at and how a frame is brought to it, the delay of asynchronous execution, and the fields of a state vector and of a command."""
+        """Return what the client has to know of the policy: the control frequency, the control steps between two frames, the size the policy reads every camera at and how a frame is brought to it, the delay of asynchronous execution, the supported image wire encodings, and the fields of a state vector and of a command."""
         (config, info) = (self.deployment.config, self.deployment.storage.info)
         return {
             "fps": float(info.fps),
@@ -134,6 +135,7 @@ class PolicyServer:
             "cameras": {view.name: list(size) for (view, size) in zip(info.views, config.view_sizes)},
             "resize": info.resize,
             "async_delay_steps": int(config.async_delay_steps),
+            "image_encodings": ["raw", "jpeg"],
             "state_fields": self.adapter.state_fields,
             "command_fields": self.adapter.command_fields,
         }
@@ -153,9 +155,23 @@ class PolicyServer:
             gc.freeze()
         return self.runners[instruction]
 
+    @staticmethod
+    def _decode_camera_array(arrays: dict, camera: str) -> np.ndarray:
+        """Return an RGB uint8 frame [H, W, 3] from raw ``image/<camera>`` or JPEG ``jpeg/<camera>``."""
+        raw_key = f"image/{camera}"
+        if raw_key in arrays:
+            return arrays[raw_key]
+        jpeg_key = f"jpeg/{camera}"
+        if jpeg_key in arrays:
+            bgr = cv2.imdecode(np.asarray(arrays[jpeg_key], dtype=np.uint8), cv2.IMREAD_COLOR)
+            if bgr is None:
+                raise ValueError(f"failed to decode JPEG frame for camera {camera!r}")
+            return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        raise KeyError(f"missing frame for camera {camera!r} (expected {raw_key!r} or {jpeg_key!r})")
+
     def observation(self, arrays: dict) -> tuple:
         """Return the frame of every camera, in the dataset's camera order, and the robot row [80] of a request's arrays."""
-        images = [arrays[f"image/{view.name}"] for view in self.deployment.storage.info.views]
+        images = [self._decode_camera_array(arrays, view.name) for view in self.deployment.storage.info.views]
         return (images, self.adapter.state_row(arrays["state"]))
 
     def plan_reply(self, plan: ChunkPlan) -> tuple:
