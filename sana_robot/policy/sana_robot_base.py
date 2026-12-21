@@ -9,7 +9,9 @@ import math
 import torch
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
+from sana_robot.kernels.inference.quantization.fp8 import bf16_tail_tokens
 from sana_robot.policy.attention.condition import (
+    PREFILL,
     ConditionChunkLayout,
     ConditionGatedDeltaNet,
     ConditionPass,
@@ -124,7 +126,14 @@ class SanaRobotBase(SanaRobotBackbone):
             (text, text_mask, spans) = self._pack_text(text, text_mask, spans, text_source)
         text_arguments = {"text_mask": text_mask, "prompt_group_spans": spans}
         run_layers = self._run_layers if self.training else self._run_layers_inference
-        hidden = run_layers(hidden, text, modulation, text_arguments, rope_linear, rope_softmax, layout)
+        if self.training:
+            tail = 0
+        elif condition_prefix is not None:
+            tail = 1 if condition_prefix[1] == PREFILL else action_rows
+        else:
+            tail = 1 + action_rows
+        with bf16_tail_tokens(tail):
+            hidden = run_layers(hidden, text, modulation, text_arguments, rope_linear, rope_softmax, layout)
         if condition_prefix is not None:
             full = hidden.new_zeros(batch, layout.full_tokens, hidden.shape[-1])
             hidden = full.index_copy(1, layout.keep, hidden)

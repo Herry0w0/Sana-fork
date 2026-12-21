@@ -8,6 +8,7 @@ import math
 
 import torch
 
+from sana_robot.deploy.async_exec.rtc import prefix_row_weights, rtc_guidance
 from sana_robot.deploy.memory.view_stream import ViewStream
 from sana_robot.deploy.session.ar_session import ARSession
 
@@ -78,11 +79,11 @@ class PhaseMemory:
             self.observation = self.stream.encode_observation([clip[:, -1:] for clip in window])
         return latents
 
-    def generate(self, step: int, state, state_mask, action_mask, **noise):
+    def generate(self, step: int, state, state_mask, action_mask, guidance=None, **noise):
         """Generate the chunk that starts at ``step`` on the memory of its phase; see ``ARSession.generate``."""
         self._switch(self.phase(step))
         observation = self.sink if step == 0 else self.observation
-        return self.session.generate(observation, state, state_mask, action_mask, **noise)
+        return self.session.generate(observation, state, state_mask, action_mask, guidance=guidance, **noise)
 
     def _switch(self, phase: int) -> None:
         """Load the memory of a phase into the session and the stream."""
@@ -103,7 +104,12 @@ class MemoryRTCController:
     """
 
     def __init__(
-        self, session: ARSession, stream: ViewStream, async_delay_steps: int, n_action_steps: int | None = None
+        self,
+        session: ARSession,
+        stream: ViewStream,
+        async_delay_steps: int,
+        n_action_steps: int | None = None,
+        guided: bool = True,
     ) -> None:
         """Build the controller.
 
@@ -113,6 +119,7 @@ class MemoryRTCController:
             async_delay_steps: d, the control steps the robot runs from the running chunk while the next one is
                 generated; a multiple of the video frame stride.
             n_action_steps: P, the control steps between two generated chunks; C - d when None.
+            guided: Guide every chunk after the first toward the running chunk's overlapping tail via ``guided_flow``.
         """
         self.chunk_size = session.chunk_actions
         self.async_delay_steps = int(async_delay_steps)
@@ -122,6 +129,8 @@ class MemoryRTCController:
         self.frame_stride = session.policy.video_frame_stride(session.data_info)
         self.memory = PhaseMemory(session, stream, self.n_action_steps, self.frame_stride)
         self.window_steps = self.memory.window_steps
+        self.guided = bool(guided)
+        self.row_weights = prefix_row_weights(self.chunk_size - self.n_action_steps, self.async_delay_steps)
 
     def open(self, window, state, state_mask, action_mask, **noise) -> torch.Tensor:
         """Open an episode at its first frame and generate chunk 0. Returns its normalized actions [1, C, 80]."""
@@ -133,6 +142,10 @@ class MemoryRTCController:
         self.memory.commit_window(step, window)
 
     def generate(self, step: int, window, state, state_mask, action_mask, running=None, **noise) -> torch.Tensor:
-        """Commit the window that ends at ``step`` and generate the chunk that starts there. Returns its normalized actions [1, C, 80]."""
+        """Commit the window that ends at ``step`` and generate the chunk that starts there, optionally guided toward the rows it shares with ``running``. Returns its normalized actions [1, C, 80]."""
         self.memory.commit_window(step, window)
-        return self.memory.generate(step, state, state_mask, action_mask, **noise)[0]
+        guidance = None
+        if self.guided and running is not None and self.chunk_size > self.n_action_steps:
+            shared = running[:, self.n_action_steps :]
+            guidance = rtc_guidance(shared, self.row_weights, action_mask)
+        return self.memory.generate(step, state, state_mask, action_mask, guidance=guidance, **noise)[0]

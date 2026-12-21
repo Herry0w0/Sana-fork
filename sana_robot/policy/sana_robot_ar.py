@@ -9,6 +9,7 @@ import functools
 import torch
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
+from sana_robot.kernels.inference.quantization.fp8 import bf16_tail_tokens
 from sana_robot.policy.attention.causal_cross_attention import (
     ChunkTextCrossAttention,
     chunk_text_spans,
@@ -522,17 +523,19 @@ class SanaRobotAR(SanaRobotBackbone):
             attention_arguments["teacher_forcing_clean_segments"] = teacher_forcing_chunks
             attention_arguments["observation_spans"] = noisy_observation_spans(view_areas, chunk_frames)
             softmax_arguments = dict(window_chunks=self.sliding_window_chunks, sink_phases=sink_phases)
-        hidden = self._run_layers(
-            hidden,
-            text,
-            modulation,
-            text_spans,
-            rope_linear,
-            rope_softmax,
-            attention_arguments,
-            softmax_arguments,
-            kv_caches,
-        )
+        tail = robot_count if teacher_forcing_chunks is None else 0
+        with bf16_tail_tokens(tail):
+            hidden = self._run_layers(
+                hidden,
+                text,
+                modulation,
+                text_spans,
+                rope_linear,
+                rope_softmax,
+                attention_arguments,
+                softmax_arguments,
+                kv_caches,
+            )
         if teacher_forcing_chunks is not None:
             hidden = hidden.index_select(1, restore)
 

@@ -12,6 +12,7 @@ from sana_robot.deploy.sampling.flow_euler import (
     draw_noise,
     euler_step,
     flow_schedule,
+    guided_flow,
     host_geometry,
     sample_dtype,
     session_verb,
@@ -152,6 +153,7 @@ class ARSession:
         video_noise: torch.Tensor | None = None,
         action_noise: torch.Tensor | None = None,
         generator: torch.Generator | None = None,
+        guidance: tuple | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Generate the next chunk from the current observation and state. The memory does not change.
 
@@ -164,6 +166,8 @@ class ARSession:
             video_noise: Starting noise of the target latents [1, C, f, 1, sum(H_v * W_v)]; drawn when None.
             action_noise: Starting noise of the actions [1, A, 80]; drawn when None.
             generator: Random generator of the noise that is drawn.
+            guidance: Real-time chunking guidance: the actions to stay close to [1, A, 80] and their weights
+                [1, A, 80], as ``sana_robot.deploy.async_exec.rtc.rtc_guidance`` returns them; None for none.
 
         Returns:
             The normalized actions [1, A, 80] and the predicted target latents [1, C, f, 1, sum(H_v * W_v)].
@@ -174,6 +178,12 @@ class ARSession:
             video_noise = draw_noise(shape, generator, device, dtype)
         if action_noise is None:
             action_noise = draw_noise(tuple(action_mask.shape), generator, device, dtype)
+        if guidance is None:
+            guide = action_noise.new_zeros(action_mask.shape)
+            guide_weights = action_noise.new_zeros(action_mask.shape)
+        else:
+            guide = guidance[0].to(device=device, dtype=dtype).contiguous()
+            guide_weights = guidance[1].to(device=device, dtype=dtype).contiguous()
         self.memory.refresh_phases()
         step = self.generate_step if self._graph_ready() else self._generate
         (action, video) = step(
@@ -183,6 +193,8 @@ class ARSession:
             action_mask,
             video_noise.to(dtype),
             action_noise.to(dtype),
+            guide,
+            guide_weights,
             self._chunk_index(device),
             self.memory.kept,
             *self.states,
@@ -254,7 +266,9 @@ class ARSession:
             )
         return self._new_states(text_caches)
 
-    def _generate(self, observation, state, state_mask, action_mask, video, action, chunk, kept, *states) -> tuple:
+    def _generate(
+        self, observation, state, state_mask, action_mask, video, action, guide, guide_weights, chunk, kept, *states
+    ) -> tuple:
         """Read the observation, then denoise the chunk from the given noise; returns the actions and the target latents."""
         text_caches = self._text_caches(states)
         action = action.masked_fill(~action_mask, 0)
@@ -293,9 +307,10 @@ class ARSession:
             if len(predictions) > 1:
                 unconditional = predictions[1]["video_pred"]
                 video_velocity = unconditional + self.video_cfg_scale * (video_velocity - unconditional)
-            video = euler_step(video, video_velocity, self.video_timesteps[step], self.video_levels[step + 1])
-            action = euler_step(
-                action, predictions[0]["action_pred"], self.action_timesteps[step], self.action_levels[step + 1]
+            action_flow = guided_flow(
+                predictions[0]["action_pred"], action, self.action_levels[step], guide, guide_weights
             )
+            video = euler_step(video, video_velocity, self.video_timesteps[step], self.video_levels[step + 1])
+            action = euler_step(action, action_flow, self.action_timesteps[step], self.action_levels[step + 1])
             action = action.masked_fill(~action_mask, 0)
         return (action, video)

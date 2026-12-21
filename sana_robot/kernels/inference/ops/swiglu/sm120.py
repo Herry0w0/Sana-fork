@@ -106,6 +106,8 @@ def _launch(x2d: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, h2d: to
     (tokens, in_features) = x2d.shape
     hidden = weight.shape[0] // 2
     (bm, bn, bk, group, stages, warps) = launch_recipe(x2d.device)
+    if tokens <= 32:
+        (bm, bn, bk, group, stages, warps) = (32, 64, 64, 8, 3, 4)
     grid = (triton.cdiv(tokens, bm) * triton.cdiv(hidden, bn),)
     sana_swiglu_sm120_gemm[grid](
         x2d,

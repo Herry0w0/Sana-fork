@@ -52,10 +52,12 @@ class DeployConfig:
         async_delay_steps: The control steps the robot runs from the running chunk while the next one is generated; 0
             makes the robot wait for every chunk.
         n_action_steps: The control steps between two generated chunks; ``chunk_size - async_delay_steps`` when unset.
+        rtc_guidance: Guide every chunk after the first toward the running chunk's overlapping tail via
+            ``guided_flow`` (zero extra latency, CUDA-graph compatible).
         optimized: Run the policy with the inference kernels of the GPU and as CUDA graphs, and compile the video
             encoder; turn it off for the plain eager path.
-        precision: The precision of the large matrix products of an optimized policy: ``bf16``, ``fp8`` or
-            ``nvfp4`` (see ``install_kernels``).
+        precision: The precision of the large matrix products of an optimized policy: ``bf16``, ``fp8``,
+            ``fp8_video`` (Video-FP8 / Action-BF16 mixed precision) or ``nvfp4`` (see ``install_kernels``).
         device: The device of the models.
     """
 
@@ -76,6 +78,7 @@ class DeployConfig:
     video_cfg_scale: float = 1.0
     async_delay_steps: int = 0
     n_action_steps: Optional[int] = None
+    rtc_guidance: bool = True
     optimized: bool = True
     precision: str = "bf16"
     device: str = "cuda"
@@ -143,9 +146,16 @@ class Deployment:
         config = self.config
         session = self.session(instruction)
         if config.policy_type == POLICY_AR:
-            controller = MemoryRTCController(session, self.stream, config.async_delay_steps, config.n_action_steps)
+            controller = MemoryRTCController(
+                session, self.stream, config.async_delay_steps, config.n_action_steps, guided=config.rtc_guidance
+            )
         else:
             controller = RTCController(
-                session, self.stream, config.chunk_size, config.async_delay_steps, config.n_action_steps
+                session,
+                self.stream,
+                config.chunk_size,
+                config.async_delay_steps,
+                config.n_action_steps,
+                guided=config.rtc_guidance,
             )
         return ChunkRunner(controller, self.robot)

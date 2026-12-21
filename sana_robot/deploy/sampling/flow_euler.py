@@ -7,9 +7,9 @@ from __future__ import annotations
 import functools
 
 import torch
-from diffusers import FlowMatchEulerDiscreteScheduler
 
 TRAIN_TIMESTEPS = 1000
+MIN_SCHEDULE_LEVEL = 0.05
 MAX_GUIDANCE_WEIGHT = 10.0
 
 
@@ -35,11 +35,29 @@ def sample_dtype(policy) -> torch.dtype:
     return torch.promote_types(policy.dtype, torch.float32)
 
 
-def flow_schedule(steps: int, shift: float, device) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return the timesteps [steps] of a Flow-Euler sampler with the given shift and its noise levels [steps + 1], the last one 0."""
-    scheduler = FlowMatchEulerDiscreteScheduler(shift=float(shift))
-    scheduler.set_timesteps(int(steps), device=device)
-    return (scheduler.timesteps, scheduler.sigmas)
+def flow_schedule(
+    steps: int, shift: float, device, min_level: float = MIN_SCHEDULE_LEVEL
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the timesteps [steps] of a Flow-Euler sampler with the given shift and its noise levels [steps + 1], the last one 0.
+
+    Replaces diffusers' default ``s_end = 1 / 1000`` (where ``t = 1`` falls in the zero-weight training boundary)
+    with ``min_level = 0.05``, preserving a well-supervised low-noise refinement pass (e.g. ``a_t = 50, v_t = 208``)
+    that cuts intra-chunk action jitter without extra latency.
+    """
+    steps = int(steps)
+    if steps == 1:
+        base = torch.tensor([1.0, 0.0], dtype=torch.float64, device=device)
+    else:
+        base = torch.cat(
+            (
+                torch.linspace(1.0, float(min_level), steps, dtype=torch.float64, device=device),
+                torch.zeros(1, dtype=torch.float64, device=device),
+            )
+        )
+    s = float(shift)
+    sigmas = (s * base / (1.0 + (s - 1.0) * base)).to(torch.float32)
+    timesteps = sigmas[:-1] * TRAIN_TIMESTEPS
+    return (timesteps, sigmas)
 
 
 def euler_step(
