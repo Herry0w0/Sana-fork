@@ -9,6 +9,7 @@ import torch
 from sana_robot.deploy.memory.softmax_memory import SoftmaxMemory
 from sana_robot.deploy.runtime.cuda_graph import CudaGraphDriver
 from sana_robot.deploy.sampling.flow_euler import (
+    MAX_GUIDANCE_WEIGHT,
     draw_noise,
     euler_step,
     flow_schedule,
@@ -17,6 +18,7 @@ from sana_robot.deploy.sampling.flow_euler import (
     sample_dtype,
     session_verb,
 )
+from sana_robot.policy.embedding.subspace import precompute_wls_operators, wls_subspace_guided_flow
 from sana_robot.policy.layout.multiview import batch_view_shapes
 from sana_robot.policy.sana_robot_ar import SanaRobotAR
 
@@ -53,6 +55,9 @@ class ARSession:
         video_cfg_scale: float = 1.0,
         unconditional_embeddings: torch.Tensor | None = None,
         unconditional_mask: torch.Tensor | None = None,
+        rtc_row_weights: torch.Tensor | None = None,
+        rtc_wls_gamma: float = 20.0,
+        action_noise_scale: float = 1.0,
     ) -> None:
         """Build a session for one task prompt.
 
@@ -73,6 +78,7 @@ class ARSession:
         """
         self.policy = policy
         self.video_cfg_scale = float(video_cfg_scale)
+        self.action_noise_scale = float(action_noise_scale)
         self.texts = [(text_embeddings.to(policy.dtype), text_mask)]
         if self.video_cfg_scale != 1.0:
             self.texts.append((unconditional_embeddings.to(policy.dtype), unconditional_mask))
@@ -82,6 +88,18 @@ class ARSession:
         (self.video_timesteps, self.video_levels) = flow_schedule(self.steps, video_flow_shift, device)
         (self.action_timesteps, self.action_levels) = flow_schedule(self.steps, action_flow_shift, device)
         (self.chunk_actions, self.chunk_frames) = policy.chunk_size(self.data_info)
+        subspace_k = int(getattr(policy, "action_subspace_k", 0))
+        self._wls_ops = None
+        if subspace_k > 0 and rtc_row_weights is not None and float(rtc_wls_gamma) > 0:
+            self._wls_ops = precompute_wls_operators(
+                self.chunk_actions,
+                subspace_k,
+                rtc_row_weights,
+                self.action_levels[:-1],
+                float(rtc_wls_gamma),
+                MAX_GUIDANCE_WEIGHT,
+                device,
+            )
         view_areas = [height * width for (height, width) in batch_view_shapes(self.data_info)]
         self.memory = SoftmaxMemory(
             view_areas, self.chunk_frames, self.chunk_actions, policy.sliding_window_chunks, policy.vae_temporal_stride
@@ -177,7 +195,7 @@ class ARSession:
             shape = (1, observation_latent.shape[1], self.chunk_frames, *observation_latent.shape[3:])
             video_noise = draw_noise(shape, generator, device, dtype)
         if action_noise is None:
-            action_noise = draw_noise(tuple(action_mask.shape), generator, device, dtype)
+            action_noise = draw_noise(tuple(action_mask.shape), generator, device, dtype) * self.action_noise_scale
         if guidance is None:
             guide = action_noise.new_zeros(action_mask.shape)
             guide_weights = action_noise.new_zeros(action_mask.shape)
@@ -307,9 +325,24 @@ class ARSession:
             if len(predictions) > 1:
                 unconditional = predictions[1]["video_pred"]
                 video_velocity = unconditional + self.video_cfg_scale * (video_velocity - unconditional)
-            action_flow = guided_flow(
-                predictions[0]["action_pred"], action, self.action_levels[step], guide, guide_weights
-            )
+            if self._wls_ops is not None:
+                (p0, ax_list, ag_list, slot_mask) = self._wls_ops
+                action_flow = wls_subspace_guided_flow(
+                    predictions[0]["action_pred"],
+                    action,
+                    self.action_levels[step],
+                    guide,
+                    guide_weights,
+                    p0,
+                    ax_list[step],
+                    ag_list[step],
+                    slot_mask,
+                    std_max_weight=MAX_GUIDANCE_WEIGHT,
+                )
+            else:
+                action_flow = guided_flow(
+                    predictions[0]["action_pred"], action, self.action_levels[step], guide, guide_weights
+                )
             video = euler_step(video, video_velocity, self.video_timesteps[step], self.video_levels[step + 1])
             action = euler_step(action, action_flow, self.action_timesteps[step], self.action_levels[step + 1])
             action = action.masked_fill(~action_mask, 0)

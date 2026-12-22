@@ -10,7 +10,7 @@ import torch
 from sana_robot.data.format.normalization import load_normalization
 from sana_robot.data.storage import open_storage
 from sana_robot.deploy.async_exec.memory_rtc import MemoryRTCController
-from sana_robot.deploy.async_exec.rtc import RTCController
+from sana_robot.deploy.async_exec.rtc import RTCController, prefix_row_weights
 from sana_robot.deploy.async_exec.runner import ChunkRunner
 from sana_robot.deploy.io.robot import RobotInterface
 from sana_robot.deploy.memory.view_stream import ViewStream
@@ -53,7 +53,10 @@ class DeployConfig:
             makes the robot wait for every chunk.
         n_action_steps: The control steps between two generated chunks; ``chunk_size - async_delay_steps`` when unset.
         rtc_guidance: Guide every chunk after the first toward the running chunk's overlapping tail via
-            ``guided_flow`` (zero extra latency, CUDA-graph compatible).
+            ``guided_flow`` (or precomputed FP32 WLS when ``policy.action_subspace_k > 0``; zero extra latency,
+            CUDA-graph compatible).
+        rtc_wls_gamma: Prefix fidelity weight for precomputed FP32 WLS when ``policy.action_subspace_k > 0``.
+        action_noise_scale: Scale applied to initial Gaussian action noise (1.0 = standard, 0.7 = mild cooling).
         optimized: Run the policy with the inference kernels of the GPU and as CUDA graphs, and compile the video
             encoder; turn it off for the plain eager path.
         precision: The precision of the large matrix products of an optimized policy: ``bf16``, ``fp8``,
@@ -79,6 +82,8 @@ class DeployConfig:
     async_delay_steps: int = 0
     n_action_steps: Optional[int] = None
     rtc_guidance: bool = True
+    rtc_wls_gamma: float = 20.0
+    action_noise_scale: float = 1.0
     optimized: bool = True
     precision: str = "bf16"
     device: str = "cuda"
@@ -139,7 +144,25 @@ class Deployment:
         unconditional = (None, None)
         if config.video_cfg_scale != 1.0:
             unconditional = self.encode_text([self.robot.prompts(None)])
-        return ARSession(*arguments, config.video_cfg_scale, *unconditional)
+        n_act = (
+            config.chunk_size - config.async_delay_steps
+            if config.n_action_steps is None
+            else int(config.n_action_steps)
+        )
+        overlap = max(0, int(config.chunk_size) - int(n_act))
+        row_weights = (
+            prefix_row_weights(overlap, config.async_delay_steps)
+            if (config.rtc_guidance and overlap > 0)
+            else None
+        )
+        return ARSession(
+            *arguments,
+            config.video_cfg_scale,
+            *unconditional,
+            rtc_row_weights=row_weights,
+            rtc_wls_gamma=config.rtc_wls_gamma,
+            action_noise_scale=config.action_noise_scale,
+        )
 
     def runner(self, instruction: str) -> ChunkRunner:
         """Return the runner of a task, which a control loop drives; see ``ChunkRunner``."""

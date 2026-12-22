@@ -13,13 +13,13 @@ from sana_robot.deploy.session.base_session import BaseSession
 
 
 def prefix_row_weights(overlap_steps: int, async_delay_steps: int) -> torch.Tensor:
-    """Return the guidance weight of every row a new chunk shares with the running one: 1 on the first ``async_delay_steps``, which the robot runs while the chunk is generated, then a decay to 0 over the rest."""
+    """Return the guidance weight of every row a new chunk shares with the running one: 1 on the first ``async_delay_steps``, which the robot runs while the chunk is generated, then a smooth cosine decay to 0 over the rest."""
     delay = min(int(async_delay_steps), int(overlap_steps))
     weights = torch.zeros(int(overlap_steps))
     weights[:delay] = 1
     if overlap_steps > delay:
-        decay = torch.linspace(1, 0, int(overlap_steps) - delay + 2)[1:-1]
-        weights[delay:] = decay * torch.expm1(decay) / (math.e - 1)
+        t = torch.linspace(0.0, 1.0, int(overlap_steps) - delay + 2)[1:-1]
+        weights[delay:] = 0.5 * (1.0 + torch.cos(math.pi * t))
     return weights
 
 

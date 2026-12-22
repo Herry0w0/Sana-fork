@@ -1,11 +1,14 @@
 # SANA-Robot-AR finetuning recipe for Galbot G1 (46D state / 35D action, torso_ros EEF + 12D wrist F/T + chassis_wz).
-# Modeled on official configs/robotwin_ar.yaml, tuned & profiled on 2x RTX 6000D (85 GB, GPUs 1 & 2):
-#   - Peak VRAM: ~58.2 GB alloc / ~72.5 GB reserved per GPU at chunk_budget=48 (~95.6 chunks/step across 2 GPUs,
-#     ~89.2 supervised chunks/step; Gemma-2-2B cached & released).
-#   - Throughput: ~16.2 s/step steady-state (online VAE with batched obs + augmentation, fused AdamW, data=0.00s).
-#   - SANA epoch math: EpisodeWindowDataset expands 161 eps into 5,152 shifted windows (~69.3k supervised chunks,
-#     ~777 steps/epoch at chunk_budget=48 on 2 GPUs). max_steps=4000 trains ~5.15 SANA epochs (~357k supervised chunks)
-#     in ~18.0h, saving checkpoints every 1000 steps.
+# Modeled on official configs/robotwin_ar.yaml & configs/libero_ar.yaml, tuned on 2x RTX 6000D (85 GB):
+#   - Peak VRAM: ~58.2 GB alloc / ~72.5 GB reserved per GPU at chunk_budget=48 (~89.2 supervised chunks/step;
+#     Gemma-2-2B cached & released).
+#   - Official training fixes:
+#       * timestep_weighting: false   (aligns with configs/libero_ar.yaml; fixes sigma->0 zero-weight floor)
+#       * action_loss_weight: 5.0     (prevents video_loss ~0.13 from drowning action_loss ~0.005)
+#   - Training-native C^2 cubic B-spline action subspace (single source of truth: policy.action_subspace_k):
+#       * Applied identically to dataset targets (x0 = P x0), flow loss (||P(v_raw - v_target)||^2),
+#         and SanaRobotAR.predict_actions (FP32 subspace velocity); grippers & chassis_wz untouched.
+#       * Tunable per dataset (e.g. 6 for 30 Hz manipulation, 8-10 for higher-frequency motions, 0 to disable).
 #
 # Launch:
 #   CUDA_VISIBLE_DEVICES=1,2 GPUS=2 bash scripts/train/train_ar.sh configs/galbot_g1_ar.yaml
@@ -18,6 +21,7 @@ policy:
   spatial_layout: t_shape
   actions_per_chunk: 32
   sliding_window_chunks: 1
+  action_subspace_k: 6
 data:
   path: /mnt/data3/jiangxirui/datasets/views/galbot_g1_sana_view_46s_35a
   lerobot_mapping: configs/galbot_g1_lerobot_mapping.json
@@ -53,11 +57,12 @@ optimizer:
   warmup_steps: 200
   min_learning_rate_ratio: 0.01
   gradient_clip: 1.0
-max_steps: 4000
+max_steps: 12000
 save_steps: 1000
 log_steps: 10
 seed: 1
-action_loss_weight: 1.0
+action_loss_weight: 5.0
+timestep_weighting: false
 instruction_dropout: 0.1
 tracker: swanlab
 swanlab_project: galbot_g1_sana_robot

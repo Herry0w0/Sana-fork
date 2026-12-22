@@ -18,6 +18,7 @@ from sana_robot.data.base.dataset import (
 )
 from sana_robot.data.base.windows import window_frame_rows, window_robot_rows
 from sana_robot.data.format.episode import task_ids
+from sana_robot.policy.embedding.subspace import project_action_chunks
 
 CHUNK_FIELDS = ("chunk_states", "chunk_states_mask", "chunk_supervised")
 ROW_FIELDS = ("action", "action_mask", "action_loss_mask")
@@ -91,6 +92,7 @@ class EpisodeWindowDataset(torch.utils.data.Dataset):
         video_frame_stride=4,
         latent_store=None,
         augment=None,
+        action_subspace_k: int = 0,
     ):
         self.storage = storage
         self.augment = augment
@@ -99,6 +101,7 @@ class EpisodeWindowDataset(torch.utils.data.Dataset):
         self.chunk_size = int(chunk_size)
         self.video_frame_stride = int(video_frame_stride)
         self.latent_store = latent_store
+        self.action_subspace_k = int(action_subspace_k)
         episode_rows = [record.rows for record in storage.episodes]
         self.window_episode, self.window_head_rows, self.window_chunks = build_windows(
             episode_rows, self.chunk_size, self.video_frame_stride
@@ -115,6 +118,9 @@ class EpisodeWindowDataset(torch.utils.data.Dataset):
         state, action = self.storage.read_rows(record)
         states, actions, real_rows = window_robot_rows(state, action, -head_rows, chunks, self.chunk_size)
         robot = normalized_robot_rows(states, actions, real_rows, info, self.normalization)
+        if self.action_subspace_k > 0:
+            robot["actions"] = project_action_chunks(robot["actions"], self.action_subspace_k, self.chunk_size)
+            robot["actions"] = torch.where(robot["action_mask"], robot["actions"], torch.zeros_like(robot["actions"]))
         supervised = torch.from_numpy(supervised_chunks(head_rows, chunks))
         loss_mask = robot["real_action_mask"] & supervised.repeat_interleave(self.chunk_size)[:, None]
         sample = {

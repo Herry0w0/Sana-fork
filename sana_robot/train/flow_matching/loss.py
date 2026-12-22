@@ -7,6 +7,8 @@ from __future__ import annotations
 import torch
 import torch.distributed as dist
 
+from sana_robot.policy.embedding.subspace import project_action_chunks
+
 
 def chunk_video_losses(prediction, target, weights, valid, chunks: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Return the video loss of every chunk [B, L] and the latent values it averages: the weighted squared error of the chunk's target latents [B, C, L * f, tokens], averaged over the valid ones. ``weights`` and ``valid`` hold one value per target latent frame [B, L * f]."""
@@ -18,9 +20,15 @@ def chunk_video_losses(prediction, target, weights, valid, chunks: int) -> tuple
     return sums / counts.clamp_min(1), counts
 
 
-def chunk_action_losses(prediction, target, weights, mask, chunks: int) -> tuple[torch.Tensor, torch.Tensor]:
+def chunk_action_losses(
+    prediction, target, weights, mask, chunks: int, action_subspace_k: int = 0
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Return the action loss of every chunk [B, L] and the values it averages: the weighted squared error of the chunk's action rows [B, L * A, 80], averaged over the cells of ``mask``. ``weights`` holds one value per action row [B, L * A]."""
-    error = (prediction.float() - target.float()).square() * weights.float()[:, :, None]
+    diff = prediction.float() - target.float()
+    if int(action_subspace_k) > 0:
+        chunk_size = diff.shape[1] // int(chunks)
+        diff = project_action_chunks(diff, int(action_subspace_k), chunk_size)
+    error = diff.square() * weights.float()[:, :, None]
     mask = mask.bool()
     per_chunk = (int(chunks), error.shape[1] // int(chunks))
     sums = torch.where(mask, error, torch.zeros_like(error)).unflatten(1, per_chunk).sum(dim=(2, 3))

@@ -10,7 +10,7 @@ import torch
 
 TRAIN_TIMESTEPS = 1000
 MIN_SCHEDULE_LEVEL = 0.05
-MAX_GUIDANCE_WEIGHT = 10.0
+MAX_GUIDANCE_WEIGHT = 1.0 / MIN_SCHEDULE_LEVEL
 
 
 def session_verb(method):
@@ -97,6 +97,8 @@ def guidance_weight(noise_level: torch.Tensor) -> torch.Tensor:
 def guided_flow(
     flow: torch.Tensor, action: torch.Tensor, noise_level: torch.Tensor, guide: torch.Tensor, weights: torch.Tensor
 ) -> torch.Tensor:
-    """Pull an action flow toward the actions ``guide`` under ``weights`` (real-time chunking): the clean actions the step implies, action - noise_level * flow, are compared with the guide and the flow becomes flow - weight * error. Zero weights leave the flow as it is."""
-    error = (guide.float() - (action.float() - noise_level * flow.float())) * weights.float()
-    return (flow.float() - guidance_weight(noise_level) * error).to(flow.dtype)
+    """Pull an action flow toward the actions ``guide`` under ``weights`` (real-time chunking): the clean actions the step implies, action - noise_level * flow, are compared with the guide and the flow becomes flow - weight * error. Zero weights leave the flow as it is. Kept in FP32 to avoid BF16 rounding sawtooth before ``euler_step``."""
+    with torch.autocast(device_type=action.device.type, enabled=False):
+        sigma = noise_level.float()
+        error = (guide.float() - (action.float() - sigma * flow.float())) * weights.float()
+        return flow.float() - guidance_weight(sigma) * error

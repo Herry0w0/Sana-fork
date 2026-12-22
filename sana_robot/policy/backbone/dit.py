@@ -15,6 +15,7 @@ from sana_robot.policy.backbone.norms import RMSNorm
 from sana_robot.policy.embedding.embedders import CaptionEmbedder, FinalLayer, TimestepEmbedder, VideoPatchEmbed
 from sana_robot.policy.embedding.robot import ROBOT_DIM, ActionFinalLayer, MaskedProjector
 from sana_robot.policy.embedding.rope import PhysicalTimeRotary
+from sana_robot.policy.embedding.subspace import subspace_flow_velocity
 from sana_robot.policy.layout.multiview import (
     SPATIAL_LAYOUT_2X2,
     SPATIAL_LAYOUT_T_SHAPE,
@@ -43,6 +44,7 @@ class SanaRobotBackbone(nn.Module):
         patch_size: tuple = (1, 1, 1),
         vae_temporal_stride: int = 8,
         spatial_layout: str = SPATIAL_LAYOUT_2X2,
+        action_subspace_k: int = 0,
     ) -> None:
         """Build the embedders, the layer stack and the output heads.
 
@@ -74,6 +76,7 @@ class SanaRobotBackbone(nn.Module):
         self.attn_res_block_size = attn_res_block_size
         self.vae_temporal_stride = int(vae_temporal_stride)
         self.spatial_layout = spatial_layout
+        self.action_subspace_k = int(action_subspace_k)
         self.softmax_layer_indices = softmax_layer_indices(depth, softmax_ratio)
         self.t_embedder = TimestepEmbedder(hidden_size)
         self.t_block = nn.Sequential(nn.SiLU(), nn.Linear(hidden_size, 6 * hidden_size, bias=True))
@@ -216,6 +219,26 @@ class SanaRobotBackbone(nn.Module):
         )
 
     def predict_actions(self, action_hidden, action_condition, data_info: dict) -> torch.Tensor:
-        """Return the action prediction [B, A, 80] with the unused action dimensions zeroed."""
+        """Return the action prediction [B, A, 80] with the unused action dimensions zeroed.
+
+        When ``action_subspace_k > 0`` at inference, applies the model's exact FP32 C^2 cubic B-spline subspace
+        velocity parameterization ``v_pred = ((I - P) x_sigma) / sigma + P v_raw`` on continuous arm/EEF slots
+        (mathematically identical to the projected flow loss ``||P(v_raw - v_target)||^2`` used in training).
+        """
         action_mask = data_info["action_mask"].to(action_hidden.device)
-        return self.action_head(action_hidden, action_condition).masked_fill(~action_mask, 0)
+        v_raw = self.action_head(action_hidden, action_condition).masked_fill(~action_mask, 0)
+        if (
+            self.action_subspace_k > 0
+            and not self.training
+            and "teacher_forcing_num_chunks" not in data_info
+            and "action" in data_info
+            and "action_timestep" in data_info
+            and action_hidden.shape[1] == data_info["action"].shape[1]
+        ):
+            x_sigma = data_info["action"].to(action_hidden.device)
+            sigma = data_info["action_timestep"].to(device=action_hidden.device, dtype=torch.float32) / 1000.0
+            if sigma.ndim == 2:
+                sigma = sigma.unsqueeze(-1)
+            v_pred = subspace_flow_velocity(v_raw, x_sigma, sigma, self.action_subspace_k)
+            return v_pred.masked_fill(~action_mask, 0)
+        return v_raw

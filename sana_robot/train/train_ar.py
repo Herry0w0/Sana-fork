@@ -43,6 +43,7 @@ def train_ar(config: ARTrainConfig) -> None:
     start_tracking(accelerator, config, config.run_name or Path(config.work_dir).name)
 
     data = config.data
+    subspace_k = int(config.policy.get("action_subspace_k", 0))
     latent_store = LatentStore(data.latent_store) if data.latent_store else None
     dataset = EpisodeWindowDataset(
         open_storage(data.path, data.lerobot_mapping),
@@ -52,6 +53,7 @@ def train_ar(config: ARTrainConfig) -> None:
         data.video_frame_stride,
         latent_store,
         partial(augment_views, settings=data.augmentation) if data.augmentation else None,
+        action_subspace_k=subspace_k,
     )
     loader = window_dataloader(
         dataset, data.chunk_budget, world_size, accelerator.process_index, config.seed, data.num_workers
@@ -78,6 +80,7 @@ def train_ar(config: ARTrainConfig) -> None:
             config.action_loss_weight,
             world_size,
             config.timestep_weighting,
+            action_subspace_k=subspace_k,
         )
 
     train_policy(config, accelerator, policy, loader, plan, step_loss)

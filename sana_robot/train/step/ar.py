@@ -182,7 +182,9 @@ def window_flow_inputs(
     return inputs, targets
 
 
-def window_losses(output: dict, targets: dict, batch: dict, action_loss_weight: float) -> dict:
+def window_losses(
+    output: dict, targets: dict, batch: dict, action_loss_weight: float, action_subspace_k: int = 0
+) -> dict:
     """Compute the training loss of a batch of windows from the policy's output.
 
     Args:
@@ -213,6 +215,7 @@ def window_losses(output: dict, targets: dict, batch: dict, action_loss_weight: 
         targets["action_weights"],
         batch["action_loss_mask"][:, targets["action_positions"]],
         chunks,
+        action_subspace_k=action_subspace_k,
     )
     video_loss = mean_over_trained_chunks(video_losses, trained & (video_counts > 0))
     action_loss = mean_over_trained_chunks(action_losses, trained & (action_counts > 0))
@@ -235,6 +238,7 @@ def window_training_loss(
     action_loss_weight: float,
     world_size: int,
     timestep_weighting: bool = True,
+    action_subspace_k: int = 0,
 ) -> dict:
     """Run the policy on a noised batch of windows and compute the loss to backpropagate on this rank.
 
@@ -258,6 +262,6 @@ def window_training_loss(
     inputs, targets = window_flow_inputs(batch, window_latents, observation_latents, noise, timestep_weighting)
     scale = global_chunk_scale(batch["chunk_supervised"], world_size)
     output = model(text_embeddings=text_embeddings, text_mask=text_mask, **inputs)
-    losses = window_losses(output, targets, batch, action_loss_weight)
+    losses = window_losses(output, targets, batch, action_loss_weight, action_subspace_k=action_subspace_k)
     losses["scaled_loss"] = losses["loss"] * scale
     return losses
