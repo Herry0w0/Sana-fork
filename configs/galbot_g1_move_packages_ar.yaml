@@ -1,0 +1,51 @@
+# SANA-Robot-AR 4-GPU cached-latent finetuning recipe for Galbot G1:
+#   Dataset: move_the_packages_apart_sana_46s_35a (161 eps, 143,832 frames, max 44 chunks, med 29 chunks)
+#   Hardware: 4x RTX 6000D (GPUs 4,5,6,7), HYBRID_SHARD (peak ~46.3 GB alloc / ~55.9 GB resv incl. EMA)
+#   Packing: chunk_budget=60 -> 94.5% utilization (226.7 chunks/step, 653 steps/epoch)
+#   Schedule: ~9.2 epochs = 6,000 steps (~15.6 s/step -> ~26.0 h total; ~8.5 epochs at 24h)
+#   Checkpoints: save_steps=2000 -> step_2000 (~3.1 ep) / step_4000 (~6.1 ep) / step_6000 (~9.2 ep), 3 ckpts (~201 GB)
+#   Subspace: policy.action_subspace_k=6 (99.51% motion energy retained, 0.120 deg MAE on this dataset)
+#
+# Launch (after AR latent store is precomputed):
+#   cd /home/jiangxirui/g1/Sana && PATH=/mnt/data3/jiangxirui/conda_envs/sana-robot/bin:$PATH \
+#   CUDA_VISIBLE_DEVICES=4,5,6,7 GPUS=4 bash scripts/train/train_ar.sh configs/galbot_g1_move_packages_ar.yaml
+
+work_dir: /mnt/data3/jiangxirui/train_outputs/sana_robot_ar_move_packages_apart_k6_4gpu_cached
+run_name: move_packages_apart_k6_4gpu_cached_6k
+checkpoint: checkpoints/sana_robot_ar_pretrain.pth
+vae: checkpoints/LTX-2.3-Diffusers
+text_encoder: checkpoints/gemma-2-2b-it
+policy:
+  spatial_layout: t_shape
+  actions_per_chunk: 32
+  sliding_window_chunks: 1
+  action_subspace_k: 6
+data:
+  path: /mnt/data3/jiangxirui/datasets/views/move_the_packages_apart_sana_46s_35a
+  lerobot_mapping: configs/galbot_g1_lerobot_mapping.json
+  normalization: /mnt/data3/jiangxirui/datasets/views/move_the_packages_apart_sana_46s_35a/sana_normalization.json
+  view_sizes: [[384, 480], [192, 256], [192, 256]]
+  latent_store: /mnt/data3/jiangxirui/datasets/views/move_the_packages_apart_sana_46s_35a_ar_latents
+  augmentation: null
+  chunk_size: 32
+  video_frame_stride: 4
+  chunk_budget: 60
+  num_workers: 6
+optimizer:
+  learning_rate: 5.0e-5
+  betas: [0.9, 0.95]
+  eps: 1.0e-10
+  weight_decay: 0.01
+  decay_biases_and_norms: true
+  warmup_steps: 250
+  min_learning_rate_ratio: 0.01
+  gradient_clip: 1.0
+max_steps: 6000
+save_steps: 2000
+log_steps: 10
+seed: 1
+action_loss_weight: 5.0
+timestep_weighting: false
+instruction_dropout: 0.1
+tracker: swanlab
+swanlab_project: galbot_g1_sana_robot

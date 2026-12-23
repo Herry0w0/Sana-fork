@@ -1,0 +1,35 @@
+# SANA-Robot-AR deployment config for Galbot G1 — move_the_packages_apart_sana_46s_35a (46D state / 35D action).
+# Trained natively with C^2 cubic B-spline action subspace (policy.action_subspace_k: 6), timestep_weighting: false,
+# and action_loss_weight: 5.0. Points directly to raw weights (pytorch_model_fsdp.bin) to avoid EMA lag on chassis_wz.
+#
+# Launch on idle GPU 1 (while GPUs 4,5,6,7 continue training step_4000 -> step_6000):
+#   cd /home/jiangxirui/g1/Sana && PATH=/mnt/data3/jiangxirui/conda_envs/sana-robot/bin:$PATH \
+#   CUDA_VISIBLE_DEVICES=1 bash scripts/deploy/server.sh configs/galbot_g1_move_packages_deploy.yaml --host 0.0.0.0 --port 8000 --async_delay_steps 12 --n_action_steps 16
+
+policy_type: ar
+checkpoint: /mnt/data3/jiangxirui/train_outputs/sana_robot_ar_move_packages_apart_k6_4gpu_cached/checkpoints/step_4000/model/pytorch_model_fsdp.bin
+vae: checkpoints/LTX-2.3-Diffusers
+text_encoder: checkpoints/gemma-2-2b-it
+policy:
+  spatial_layout: t_shape
+  actions_per_chunk: 32
+  sliding_window_chunks: 1
+  action_subspace_k: 6
+dataset: /mnt/data3/jiangxirui/datasets/views/move_the_packages_apart_sana_46s_35a
+lerobot_mapping: configs/galbot_g1_lerobot_mapping.json
+normalization: /mnt/data3/jiangxirui/datasets/views/move_the_packages_apart_sana_46s_35a/sana_normalization.json
+view_sizes: [[384, 480], [192, 256], [192, 256]]
+chunk_size: 32
+video_frame_stride: 4
+steps: 4
+video_flow_shift: 5.0
+action_flow_shift: 1.0
+video_cfg_scale: 1.0
+async_delay_steps: 12
+n_action_steps: 16
+rtc_guidance: true
+rtc_wls_gamma: 20.0
+action_noise_scale: 0.7
+optimized: true
+precision: fp8_video
+device: cuda
